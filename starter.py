@@ -11,13 +11,15 @@ CHROMIUM_CMD = [
     "chromium-browser",
     "--disable-gpu",
     "--disable-software-rasterizer",
-    "--no-sandbox"
+    "--no-sandbox",
+    "--restore-last-session"  # reopen tabs
 ]
 
-MEMORY_THRESHOLD_MB = 3072     # Restart if Chromium > 3 GB RAM
-CPU_THRESHOLD_PERCENT = 90     # Restart if total CPU > 90 %
-CHECK_INTERVAL = 10            # Check every 10 seconds
-CHROMIUM_MOVE_CMD = ["wmctrl", "-r", "Chromium", "-e", "0,960,0,960,1080"]  # right half of 1920×1080
+MEMORY_THRESHOLD_MB = 3072      # Restart if Chromium > 3 GB RAM
+CPU_THRESHOLD_PERCENT = 90      # Restart if total CPU > 90 %
+CHECK_INTERVAL = 10             # Check every 10 seconds
+CHROMIUM_MOVE_CMD = ["wmctrl", "-r", "Chromium", "-e", "0,960,0,960,1080"]
+HANG_IDLE_SECONDS = 60          # Restart if Chromium idle for 60s (0% CPU)
 
 # === UTILITIES ===
 def kill_process_by_name(name):
@@ -34,6 +36,7 @@ def start_process(cmd):
     return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def is_running(proc):
+    """Check if a subprocess is still alive."""
     return proc and proc.poll() is None
 
 def get_chromium_memory_mb():
@@ -52,14 +55,41 @@ def move_chromium_window():
     except FileNotFoundError:
         print("⚠️ wmctrl not installed. Run: sudo apt install wmctrl")
 
+def restart_all():
+    """Restart Chromium, Gunicorn, and automation.py"""
+    global gunicorn_proc, automation_proc, chromium_proc
+    print("🔄 Restarting all processes...")
+
+    # Stop backend
+    for p in [gunicorn_proc, automation_proc]:
+        if is_running(p):
+            p.terminate()
+
+    time.sleep(2)
+    kill_process_by_name("chromium")
+
+    # Reopen Chromium
+    chromium_proc = start_process(CHROMIUM_CMD)
+    # time.sleep(10)
+    # move_chromium_window()
+
+    # Restart backend
+    gunicorn_proc = start_process(GUNICORN_CMD)
+    automation_proc = start_process(AUTOMATION_CMD)
+
+    print("✅ Restart complete.\n")
+
 # === MAIN SUPERVISOR LOOP ===
 def main():
+    global gunicorn_proc, automation_proc, chromium_proc
     print("🚀 Launching Gunicorn, automation script, and Chromium...")
     gunicorn_proc = start_process(GUNICORN_CMD)
     automation_proc = start_process(AUTOMATION_CMD)
     chromium_proc = start_process(CHROMIUM_CMD)
-    time.sleep(5)
-    move_chromium_window()
+    # time.sleep(5)
+    # move_chromium_window()
+
+    last_chromium_active = time.time()
 
     while True:
         mem = get_chromium_memory_mb()
@@ -67,28 +97,30 @@ def main():
 
         print(f"📊 Chromium RAM: {mem:.1f} MB | CPU: {cpu:.1f}%")
 
-        # Trigger restart if thresholds exceeded
-        if mem > MEMORY_THRESHOLD_MB or cpu > CPU_THRESHOLD_PERCENT:
-            print("⚠️ Limit exceeded — restarting processes...")
-
-            # Stop backend
-            for p in [gunicorn_proc, automation_proc]:
-                if is_running(p):
-                    p.terminate()
-
-            time.sleep(2)
-            kill_process_by_name("chromium")
-
-            # Reopen Chromium and reposition
+        # Chromium crashed
+        if not is_running(chromium_proc):
+            print("⚠️ Chromium crashed — restarting...")
             chromium_proc = start_process(CHROMIUM_CMD)
-            time.sleep(10)
-            move_chromium_window()
+            # time.sleep(10)
+            # move_chromium_window()
+            last_chromium_active = time.time()
+            continue
 
-            # Restart backend
-            gunicorn_proc = start_process(GUNICORN_CMD)
-            automation_proc = start_process(AUTOMATION_CMD)
+        # Chromium hang detection (0% CPU for too long)
+        if cpu < 1.0:
+            if time.time() - last_chromium_active > HANG_IDLE_SECONDS:
+                print("⚠️ Chromium appears hung (0% CPU for too long) — restarting...")
+                restart_all()
+                last_chromium_active = time.time()
+                continue
+        else:
+            last_chromium_active = time.time()
 
-            print("✅ Restart complete.\n")
+        # Threshold-based restart
+        if mem > MEMORY_THRESHOLD_MB: # or cpu > CPU_THRESHOLD_PERCENT:
+            print("⚠️ Resource limit exceeded — restarting processes...")
+            restart_all()
+            last_chromium_active = time.time()
 
         time.sleep(CHECK_INTERVAL)
 
